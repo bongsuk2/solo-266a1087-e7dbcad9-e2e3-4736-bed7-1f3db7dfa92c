@@ -27,12 +27,29 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-from flask import Flask, abort, jsonify, redirect, render_template, request, url_for, flash
+from flask import (
+    Flask,
+    abort,
+    jsonify,
+    redirect,
+    render_template,
+    render_template_string,
+    request,
+    url_for,
+    flash,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = BASE_DIR / "data" / "repair.db"
+
+# 写事务在忙时最多等待的毫秒数：等待期间让后来的写请求短暂排队而不是立即报错。
+BUSY_TIMEOUT_MS = 10000
+
+
+class DatabaseLockedError(Exception):
+    """写事务在 busy_timeout 内仍拿不到写锁（SQLITE_BUSY），路由层映射为 503。"""
 
 # ---------------------------------------------------------------------------
 # 字段元数据：白名单驱动，避免把表单字段直接拼进 SQL
@@ -205,18 +222,67 @@ SEED_BAD_NOTE = (
 )
 
 
+def _configure_connection(conn: sqlite3.Connection) -> None:
+    """每个连接的基础参数：行工厂、外键、忙等待。
+
+    busy_timeout：写锁竞争时排队等待而不是立刻 SQLITE_BUSY；
+    journal_mode 在 init_db 中一次性设置并持久化在库文件头，无需每连接重设。
+    """
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+
+
+def _connect(db_path: str | Path) -> sqlite3.Connection:
+    # isolation_level=None：关闭 sqlite3 模块的隐式事务，全部 BEGIN/COMMIT 显式管理，
+    # 才能精确控制 deferred（读）与 IMMEDIATE（写）两种事务边界。
+    conn = sqlite3.connect(
+        str(db_path), timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None
+    )
+    _configure_connection(conn)
+    return conn
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """一次性开启 WAL（持久化在库文件头，后续连接自动继承），不支持时回退。
+
+    WAL 下读不阻塞写、写不阻塞读，满足“取数时写入可短暂等待，页面渲染期间
+    可以继续提交”；synchronous=NORMAL 在 WAL 下安全且减少 fsync。
+    """
+    try:
+        mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        if str(mode).lower() != "wal":
+            # 个别文件系统/挂载不支持 WAL，回退默认 rollback journal 也能保证正确性
+            conn.execute("PRAGMA journal_mode=DELETE")
+    except sqlite3.DatabaseError:
+        pass
+    conn.execute("PRAGMA synchronous=NORMAL")
+
+
 def init_db(db_path: str | Path) -> None:
     """建表并在空库时写入内置维修单与那笔误提交。幂等。"""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(str(path), timeout=10) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
+    conn = _connect(path)
+    try:
+        _enable_wal(conn)
+        # executescript 会自行提交，放在 autocommit 下执行；CREATE TABLE/INDEX 均为
+        # IF NOT EXISTS，并发首启时也安全。
         conn.executescript(SCHEMA_SQL)
-        n_commits = conn.execute("SELECT COUNT(*) AS n FROM commits").fetchone()["n"]
-        if n_commits == 0:
-            _seed(conn)
-        conn.commit()
+        # 检查 + 播种放进一个 IMMEDIATE 事务，与运行期写事务同一套边界。
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            n_commits = conn.execute(
+                "SELECT COUNT(*) AS n FROM commits"
+            ).fetchone()["n"]
+            if n_commits == 0:
+                _seed(conn)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    finally:
+        conn.close()
 
 
 def _seed(conn: sqlite3.Connection) -> None:
@@ -242,18 +308,51 @@ def _seed(conn: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def db_conn(db_path: str | Path):
-    """每个请求一个连接；正常退出提交，异常回滚，最终关闭。"""
-    conn = sqlite3.connect(str(db_path), timeout=10)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
+def read_tx(db_path: str | Path) -> Iterator[sqlite3.Connection]:
+    """只读事务：显式 deferred BEGIN 固定一个一致性快照。
+
+    事务内的所有 SELECT 看到的是同一个已提交状态——首页维修单与台账、
+    台账 API 的提交列表与字段明细由此保证来自同一快照。WAL 下读快照不阻塞
+    并发写事务，渲染期间（连接关闭后）其他请求照常提交。
+    """
+    conn = _connect(db_path)
     try:
+        conn.execute("BEGIN")
         yield conn
         conn.commit()
     except Exception:
         conn.rollback()
         raise
+    finally:
+        conn.close()
+
+
+@contextmanager
+def write_tx(db_path: str | Path) -> Iterator[sqlite3.Connection]:
+    """写事务：BEGIN IMMEDIATE 在事务起点立即获取 RESERVED 写锁。
+
+    这样事务内第一次 SELECT 读到的就一定是“已排在前面的写事务提交后”的最新
+    已提交值，字段镜像的 old_value 按实际入库顺序记录；并发写者在 BEGIN
+    IMMEDIATE 处排队（busy_timeout 内），超时则抛 DatabaseLockedError(503)，
+    不会出现两人读到同一旧快照的丢失更新。维修单 UPDATE 与台账
+    commits/commit_changes 在同一事务内一起提交或一起回滚。
+    """
+    conn = _connect(db_path)
+    try:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower():
+                raise DatabaseLockedError(
+                    "当前有其他修改/撤销正在提交，数据库写锁忙，请稍后重试。"
+                ) from exc
+            raise
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
     finally:
         conn.close()
 
@@ -657,6 +756,25 @@ def create_app(db_path: str | Path | None = None) -> Flask:
 
     init_db(app.config["DB_PATH"])
 
+    @app.errorhandler(DatabaseLockedError)
+    def handle_database_locked(exc: DatabaseLockedError):
+        """写锁忙（并发写在 busy_timeout 内未排到）：API 给 503 JSON，表单给友好页。"""
+        message = str(exc)
+        if request.path.startswith("/api/"):
+            return jsonify({"error": message, "retryable": True}), 503
+        return (
+            render_template_string(
+                """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+                <title>系统繁忙 · 维修单事务撤销台</title>
+                <body style="font-family:sans-serif;max-width:640px;margin:60px auto;padding:0 20px">
+                <h2>⏳ 系统繁忙</h2><p>{{ message }}</p>
+                <p><a href="{{ url_for('index') }}">返回撤销首页重试</a></p>
+                </body></html>""",
+                message=message,
+            ),
+            503,
+        )
+
     @app.context_processor
     def inject_globals():
         return {"FIELD_SPECS": FIELD_SPECS, "BATCH_FIELDS": BATCH_FIELDS, "KIND_LABELS": KIND_LABELS}
@@ -665,13 +783,14 @@ def create_app(db_path: str | Path | None = None) -> Flask:
 
     @app.get("/")
     def index():
-        with db_conn(app.config["DB_PATH"]) as conn:
+        with read_tx(app.config["DB_PATH"]) as conn:
             orders = fetch_orders(conn)
             commits, changes_by = fetch_ledger(conn)
             seed_bad = next(
                 (c for c in commits if c["kind"] == "seed-mistake" and not c["undone_at"]),
                 None,
             )
+        # 快照数据在事务内取齐后再渲染；渲染期间不持锁，其他请求可继续提交
         return render_template(
             "index.html",
             orders=orders,
@@ -683,7 +802,7 @@ def create_app(db_path: str | Path | None = None) -> Flask:
 
     @app.get("/orders/<int:order_id>/edit")
     def order_edit_form(order_id: int):
-        with db_conn(app.config["DB_PATH"]) as conn:
+        with read_tx(app.config["DB_PATH"]) as conn:
             order = conn.execute(
                 "SELECT * FROM repair_orders WHERE id = ?", (order_id,)
             ).fetchone()
@@ -698,7 +817,7 @@ def create_app(db_path: str | Path | None = None) -> Flask:
     def order_edit_submit(order_id: int):
         updates = {key: request.form.get(key, "") for key in FIELD_SPECS}
         try:
-            with db_conn(app.config["DB_PATH"]) as conn:
+            with write_tx(app.config["DB_PATH"]) as conn:
                 outcome = edit_order(
                     conn,
                     order_id,
@@ -707,7 +826,7 @@ def create_app(db_path: str | Path | None = None) -> Flask:
                     actor="web-single",
                 )
         except EditError as exc:
-            with db_conn(app.config["DB_PATH"]) as conn:
+            with read_tx(app.config["DB_PATH"]) as conn:
                 order = conn.execute(
                     "SELECT * FROM repair_orders WHERE id = ?", (order_id,)
                 ).fetchone()
@@ -741,7 +860,7 @@ def create_app(db_path: str | Path | None = None) -> Flask:
         order_ids = request.form.getlist("order_ids")
         updates = {key: request.form.get(key, "") for key in BATCH_FIELDS}
         try:
-            with db_conn(app.config["DB_PATH"]) as conn:
+            with write_tx(app.config["DB_PATH"]) as conn:
                 outcome = batch_edit(
                     conn,
                     order_ids,
@@ -763,7 +882,9 @@ def create_app(db_path: str | Path | None = None) -> Flask:
     @app.post("/undo")
     def undo_view():
         commit_no = request.form.get("commit_no", "")
-        with db_conn(app.config["DB_PATH"]) as conn:
+        # 撤销（含冲突检查/还原/留痕）与结果页取数在同一个 IMMEDIATE 事务内：
+        # 页面上的维修单与台账必然反映本次撤销后的同一已提交状态。
+        with write_tx(app.config["DB_PATH"]) as conn:
             result = undo_by_commit(conn, commit_no)
             orders = fetch_orders(conn)
             commits, changes_by = fetch_ledger(conn)
@@ -794,12 +915,12 @@ def create_app(db_path: str | Path | None = None) -> Flask:
 
     @app.get("/api/orders")
     def api_orders():
-        with db_conn(app.config["DB_PATH"]) as conn:
+        with read_tx(app.config["DB_PATH"]) as conn:
             return jsonify({"orders": fetch_orders(conn)})
 
     @app.get("/api/commits")
     def api_commits():
-        with db_conn(app.config["DB_PATH"]) as conn:
+        with read_tx(app.config["DB_PATH"]) as conn:
             commits, changes_by = fetch_ledger(conn)
         return jsonify({"commits": commits, "changes_by_commit": changes_by})
 
@@ -807,7 +928,7 @@ def create_app(db_path: str | Path | None = None) -> Flask:
     def api_batch_edit():
         data = request.get_json(silent=True) or request.form
         try:
-            with db_conn(app.config["DB_PATH"]) as conn:
+            with write_tx(app.config["DB_PATH"]) as conn:
                 outcome = batch_edit(
                     conn,
                     data.get("order_ids") or [],
@@ -824,7 +945,7 @@ def create_app(db_path: str | Path | None = None) -> Flask:
         data = request.get_json(silent=True) or request.form
         updates = {k: data.get(k) for k in FIELD_SPECS if k in data}
         try:
-            with db_conn(app.config["DB_PATH"]) as conn:
+            with write_tx(app.config["DB_PATH"]) as conn:
                 outcome = edit_order(
                     conn,
                     order_id,
@@ -842,7 +963,7 @@ def create_app(db_path: str | Path | None = None) -> Flask:
     def api_undo():
         data = request.get_json(silent=True) or request.form
         commit_no = data.get("commit_no") if hasattr(data, "get") else None
-        with db_conn(app.config["DB_PATH"]) as conn:
+        with write_tx(app.config["DB_PATH"]) as conn:
             result = undo_by_commit(conn, commit_no or "")
         status_code = {
             "success": 200,
@@ -861,7 +982,9 @@ app = create_app()
 def main() -> None:
     port = int(os.environ.get("PORT", "5000"))
     host = os.environ.get("HOST", "0.0.0.0")
-    app.run(host=host, port=port, debug=False)
+    # threaded=True：并发请求各占线程、各开独立 SQLite 连接；写事务由
+    # BEGIN IMMEDIATE + busy_timeout 串行化，读事务走 WAL 快照不阻塞写。
+    app.run(host=host, port=port, debug=False, threaded=True)
 
 
 if __name__ == "__main__":

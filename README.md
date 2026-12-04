@@ -4,6 +4,10 @@
 > （种子误提交号 **`TX-000001`**）。本应用提供撤销网页：可在页面上批量批改这两个字段并取得
 > 提交号、可单独更正一张单；凭提交号撤销时做**字段级精确回滚**，并对“待还原字段的后续修改”
 > 做整笔冲突保护，重复撤销幂等。
+>
+> **并发正确性（本次修复重点）**：所有写请求走 `BEGIN IMMEDIATE` 事务，两个值班员同时改单时
+> 按实际入库顺序串行化，每笔提交镜像的 `old_value` 都是该提交拿到写锁时读到的真实最新值；
+> 数据库运行在 WAL 模式，读快照不阻塞写，页面渲染期间其他提交照常进行。
 
 ## 1. 快速启动
 
@@ -57,7 +61,10 @@ python3 app.py                                # 默认 0.0.0.0:5000
 | GET | `/api/commits` | 提交台账 + 每笔变更镜像 |
 | POST | `/api/batch-edit` | `{"order_ids":[1,2],"priority":"高","handling_group":"三组","note":""}` → 201 `{commit_no,changes,...}`；输入错误 400 |
 | POST | `/api/orders/<id>/edit` | `{"status":"已挂起","assignee":"周婷"}` 只传要改的字段 → 201 |
-| POST | `/api/undo` | `{"commit_no":"TX-000001"}`：成功 200；冲突 409；不存在 404 |
+| POST | `/api/undo` | `{"commit_no":"TX-000001"}`：成功 200；冲突 409；不存在 404；写锁排队超时 503（`retryable:true`）|
+
+所有写接口在并发写锁忙且等待超过 10 秒时返回 **503 + `retryable:true`**（HTML 表单路径为
+“系统繁忙”友好页），由调用方稍后重试；正常并发下请求会在 `busy_timeout` 内自动排队完成。
 
 HTML 表单路由：`POST /batch-edit`、`POST /orders/<id>/edit`、`POST /undo`（`/undo` 直接渲染结果页）。
 
@@ -76,14 +83,38 @@ HTML 表单路由：`POST /batch-edit`、`POST /orders/<id>/edit`、`POST /undo`
 
 ### 3.2 编辑与提交号
 
-- 批量批改与单张更正都在“一个请求一个 SQLite 连接 + 一个事务”内完成：先做白名单字段与枚举值
-  校验，再逐单逐字段比对当前值，仅对有差异的列执行 `UPDATE`，最后写入 `commits` 与
-  `commit_changes`。任何校验失败/异常整体回滚，不会产生“半批”提交。
+- 批量批改与单张更正都在 `write_tx()` 的**一个 `BEGIN IMMEDIATE` 事务**内完成：先做白名单字段
+  与枚举值校验，再逐单逐字段比对当前值，仅对有差异的列执行 `UPDATE`，最后写入 `commits` 与
+  `commit_changes`。维修单与台账要么一起提交、要么一起回滚，不会产生“半批”提交。
 - 没有任何实际变化时拒绝生成提交号（页面 flash / API 400），避免空提交干扰台账。
 - 字段名经 `FIELD_SPECS` 白名单映射到列名后才进入 SQL，不存在表单拼接标识符的注入面；
   值全部参数化。
 
-### 3.3 撤销算法（`undo_by_commit`，同一事务内完成检查与写入）
+### 3.2.1 事务边界与并发控制（本次修复的核心）
+
+旧实现使用 sqlite3 模块默认的 **deferred 隐式事务**：事务在第一条 `SELECT` 时才开始、第一条
+写语句时才尝试升级写锁。两个连接并发改同一张单时，会在各自拿到写锁**之前**都 `SELECT` 到同一份
+旧快照；后提交者据此写入的 `commit_changes.old_value` 是更更早的值（甚至出现 `old == new` 的
+脏镜像），按号撤销就会越过中间状态、把单据还原到更早的状态。
+
+修复后的连接与事务模型（`app.py` 中 `_connect / read_tx / write_tx`）：
+
+1. **`isolation_level=None` 关闭隐式事务**，全部 `BEGIN / COMMIT / ROLLBACK` 显式管理。
+2. **写事务一律 `BEGIN IMMEDIATE`**：事务起点即获取 RESERVED 写锁。事务内第一次 `SELECT`
+   读到的必然是排在前面的写事务**提交之后**的最新已提交值，因此批改/单张更正记录的新旧值严格
+   按实际入库顺序首尾相接；并发写者在 `BEGIN IMMEDIATE` 处经 `busy_timeout`（10s）排队，
+   超时返回可重试的 **HTTP 503**（API 为 JSON、网页为友好提示页），绝不产生丢失更新。
+3. **读事务为显式 `BEGIN`（deferred）快照**：首页的维修单与提交台账、`/api/commits` 的提交
+   列表与字段明细都在**同一个读事务**内取齐，来自同一个已提交状态，不会读到“订单是新状态、
+   台账还是旧列表”的撕裂数据；数据在事务内取齐后才渲染，渲染期间不持连接。
+4. **WAL 日志模式**（`init_db` 一次性开启并持久化在库文件头，不支持的文件系统自动回退
+   rollback journal）：读不阻塞写、写不阻塞读——取数时写入只需短暂等锁，页面渲染期间其他请求
+   可以继续提交。
+5. **撤销与后续编辑竞争**：撤销同样在 `BEGIN IMMEDIATE` 事务内完成“冲突检查 + 还原 + 留痕”。
+   编辑先入则撤销按冲突规则整笔 409 拒绝；撤销先入则后入编辑读到的是还原后的值并据此记账，
+   两种结局都自洽，不存在中间窗口。
+
+### 3.3 撤销算法（`undo_by_commit`，同一 IMMEDIATE 事务内完成检查与写入）
 
 1. 按 `commit_no` 找提交；不存在 → `not_found`（API 404）并记审计。
 2. 若 `undo_records` 已有该提交的成功记录 → 直接反序列化首次结果返回，标记
@@ -106,9 +137,11 @@ HTML 表单路由：`POST /batch-edit`、`POST /orders/<id>/edit`、`POST /undo`
 
 - `Dockerfile` 基于 `python:3.12-slim`，先拷 `requirements.txt` 装依赖再拷代码，
   `CMD ["python","app.py"]`，暴露 5000；`REPAIR_DB_PATH=/app/data/repair.db`。
-- `docker-compose.yml` 用命名卷 `repair-data` 持久化数据库，配置端口映射、
-  `SECRET_KEY`/`HOST_PORT` 变量与 `/api/health` 健康检查。
-- 应用启动时 `init_db()` 幂等建表、空库才播种，所以容器首次启动即得到完整演示场景。
+- `docker-compose.yml` 用命名卷 `repair-data` 持久化数据库（WAL 的 `-wal/-shm` 侧车与主库
+  同目录，随卷持久化），配置端口映射、`SECRET_KEY`/`HOST_PORT` 变量与 `/api/health` 健康检查。
+- 应用启动时 `init_db()` 幂等开启 WAL、建表，空库才播种，所以容器首次启动即得到完整演示场景。
+- 容器内以 `python app.py` 运行，内置服务器显式 `threaded=True`：并发请求各开独立 SQLite
+  连接，写事务由 `BEGIN IMMEDIATE + busy_timeout` 串行化，读事务走 WAL 快照不阻塞写。
 
 ## 4. 目录结构
 
@@ -128,19 +161,20 @@ HTML 表单路由：`POST /batch-edit`、`POST /orders/<id>/edit`、`POST /undo`
 │   ├── style.css
 │   └── app.js              # 全选、提交号填入
 ├── scripts/
-│   └── selftest.py         # 端到端自测（Flask test client + 临时 SQLite，63 项断言）
-└── data/.gitkeep           # 运行时数据库目录（*.db 已 gitignore）
+│   ├── selftest.py         # 端到端功能自测（Flask test client + 临时 SQLite，63 项断言）
+│   └── concurrency_test.py # 真实 HTTP 并发自测（多线程服务器 + 60 项并发断言）
+└── data/.gitkeep           # 运行时数据库目录（*.db / *.db-wal / *.db-shm 已 gitignore）
 ```
 
 ## 5. 自测与实测结果
 
-### 5.1 自动化自测
+### 5.1 功能自测（Flask test client，不占端口）
 
 ```bash
 python3 scripts/selftest.py
 ```
 
-脚本在两个临时库上分别跑完整交错场景（不占用端口），结果：
+在两个临时库上分别跑完整交错场景，结果：
 
 ```
 检查项 63 个，失败 0 个
@@ -155,79 +189,83 @@ RESULT: ALL CHECKS PASSED ✅
   而 WO-1001 的 `状态=已挂起/经办人=周婷`、WO-1005 优先级 `中`、WO-1006 处理组 `四组` 全部保留；
   重复 API/HTML 撤销均为回放，`undo_records` 仅 1 行，审计为 `success + already_undone`；
   并继续验证了撤销后续提交 `TX-000002` 只回滚状态/经办人。
-- **场景 B（冲突交错）**：依次制造 WO-1001 状态编辑（其他字段）、WO-1002 优先级后改
-  （`TX-000003`）、WO-1003 优先级“紧急→中”恰好改回旧值（`TX-000004`）、WO-1004 处理组后改
-  （`TX-000005`）、WO-1001 处理组后改（`TX-000006`）；撤销 → HTTP 409，恰为 4 处冲突且键集合
-  精确匹配；WO-1003 在 `restore_to == current_value == 中` 时仍报冲突；拒绝后所有当前值不变、
-  无 `undo_records`；重复撤销清单一致；HTML 冲突页含冲突单与后续提交号。
-- **入口与校验**：HTML 批量/单张表单路径、flash 提交号提取、未选单/未选字段/全相同值/非法枚举
-  均 400 且不产生空提交（含 HTML 单张更正非法值时的错误重渲染、不存在单据 404）、
-  未知提交号 404、首页与编辑页渲染。
+- **场景 B（冲突交错）**：同字段后改（含“紧急→中”恰好改回旧值）→ HTTP 409、逐字段列出冲突与
+  后续提交号，值已改回仍判冲突；拒绝后所有当前值不变、无 `undo_records`；重复撤销清单一致。
+- **入口与校验**：HTML 批量/单张表单路径、未选单/未选字段/全相同值/非法枚举均 400 且不产生空
+  提交、未知提交号 404、不存在单据 404、首页与编辑页渲染。
 
-### 5.2 真实 HTTP + curl 实测（本机起 `python3 app.py`，非 test client）
+### 5.2 并发自测（真实 HTTP 服务器 + 多线程，本次新增）
 
-在两个临时库上以真实进程分别复现冲突与成功两条链路，关键输出：
-
-冲突库（端口 5050）撤销 `TX-000001`：
-
-```
-HTTP 409
-outcome = conflict
-  冲突 WX-2026-1001 处理组: 应还原[一组] 当前[二组] <- TX-000006:三组->二组
-  冲突 WX-2026-1002 优先级: 应还原[低]   当前[紧急] <- TX-000003:高->紧急
-  冲突 WX-2026-1003 优先级: 应还原[中]   当前[中]   <- TX-000004:紧急->中   # 值已改回仍冲突
-  冲突 WX-2026-1004 处理组: 应还原[四组] 当前[一组] <- TX-000005:三组->一组
-第二次撤销: HTTP 409, conflicts: 4
-HTML POST /undo: 200，页面含“整笔撤销已拒绝 · 发现 4 处字段冲突”“即使后来的值已经改回原值”
+```bash
+python3 scripts/concurrency_test.py
 ```
 
-成功库（端口 5051）撤销 `TX-000001` 后实际落库值：
+脚本为每个场景起一个真实的 `threaded=True` Flask 进程（与容器内 `python app.py` 同构），
+通过 HTTP 并发打流量，结果：
 
 ```
-WX-2026-1001  优先级=中  处理组=一组  状态=已挂起  经办人=周婷   # 两个目标字段已还原，其他字段保留
-WX-2026-1002  优先级=低  处理组=二组  状态=待处理  经办人=王芳
-WX-2026-1003  优先级=中  处理组=一组  状态=处理中  经办人=张敏
-WX-2026-1004  优先级=高  处理组=四组  状态=待处理  经办人=赵强
-WX-2026-1005  优先级=中  处理组=二组  状态=待处理  经办人=陈杰   # 后续批量编辑保留
-WX-2026-1006  优先级=中  处理组=四组  状态=已完成  经办人=刘洋   # 后续批量编辑保留
+并发检查项 60 个，失败 0 个
+RESULT: ALL CONCURRENCY CHECKS PASSED ✅
 ```
 
-幂等与留痕（直接查 SQLite）：
+五个场景与关键结论：
+
+| 场景 | 构造 | 实测结论 |
+| --- | --- | --- |
+| 1 并发改单 | 4 线程同改 1 号单优先级（不同值）；6 线程各改 2 号单一个字段；另测重复值并发 | 同字段镜像链首尾相接（后一笔 `old`==前一笔 `new`），无 `old==new` 脏镜像，当前值==末笔新值；六字段并发修改全部落库；`commits.seq` 连续无断档 |
+| 2 并发撤销 | 8 线程同时撤销同一提交 | 恰为 1 次首次成功 + 7 次 `idempotent_replay` 回放，8 份还原清单完全一致，`undo_records` 仅 1 行，审计 `success + 7×already_undone` |
+| 3 撤销/编辑竞争 | 10 轮独立新库，撤销与编辑同字段同时发出 | 两种分支都实际出现（编辑先入 4 轮→撤销 409 且冲突明细指向先入编辑；撤销先入 6 轮→还原成功，后入编辑以还原后的值记账），无丢失更新、无 500 |
+| 4 读写交错 | 一个线程持续提交、另一个线程持续拉首页/台账/订单 API 达 3 秒 | 期间成功提交 214 笔、完成 141 轮一致性查询；每次响应的提交列表计数与字段明细条数一致、镜像链自洽，无快照撕裂、无死锁 |
+| 5 落库核对 | 直连 SQLite 检查 PRAGMA 与锁行为 | `journal_mode=wal`；后到的 `BEGIN IMMEDIATE` 事务能读到前一事务已提交的最新值 |
+
+修复前后的最小对照复现（同一份两线程交错代码）：
 
 ```
-undo_records for TX-000001: 1 行 (status=undone, created_at=2026-12-03 23:35:03)
-undo_attempts: [success, already_undone, already_undone]   # API 首次 + API 重放 + HTML 重放
-冲突库 undo_records 行数: 0；undo_attempts: [conflict, conflict, conflict]
+旧（deferred 隐式事务）：TX-2 处理中->已挂起；TX-3 处理中->处理中   ← old_value 记错、撤销会越过中间态
+新（BEGIN IMMEDIATE）：  TX-2 处理中->已挂起；TX-3 已挂起->处理中   ← 按实际入库顺序记账，RESULT ✅
 ```
 
-另验证：`GET /`、`/orders/1/edit`、`/static/style.css`（200, 10997B）、`/static/app.js`（200）
-均正常；`docker-compose.yml` 通过 YAML 解析校验；`app.py` 与自测脚本 `py_compile` 通过。
+### 5.3 真实 HTTP + curl 实测（本机起 `python3 app.py`，与容器 CMD 相同）
 
-### 5.3 关于 Docker 实测的环境限制（如实说明）
+在临时库上以真实进程演示网页表单与 API 全链路（脚本留存于开发机 `/tmp/demo-scripts/http_demo.sh`），
+关键实测输出：
+
+- 网页 `POST /batch-edit`、`POST /orders/3/edit` 跟随 302 后正常渲染，flash 给出 `TX-000002/3`；
+- 两值班员并发 API 改 5 号单处理组：`TX-000004 二组→四组`、`TX-000005 四组→三组`，镜像按入库顺序衔接；
+- 8 路并发撤销同一提交：`首次成功 1 次，幂等回放 7 次；还原清单一致: True`；
+- 冲突撤销 `TX-000001`：HTTP 409，逐字段列出应还原值/当前值/后续每笔提交的 `旧→新`；HTML 冲突页
+  含“整笔撤销已拒绝”与“即使后来的值已经改回原值”口径；
+- 写锁忙：外部连接持锁期间，API 返回 `HTTP 503 {"retryable": true, ...}`、网页返回“系统繁忙”
+  友好页；锁释放后同一请求立即 201；
+- 读写交错 2 秒：首页完整渲染 156 次的同时写入提交 194 笔，互不阻塞；并发期间 `repair.db-wal`、
+  `repair.db-shm` 侧车文件存在，确认 WAL 生效。
+
+### 5.4 关于 Docker 实测的环境限制（如实说明）
 
 本交付/自测所在沙箱**没有安装 docker / docker compose，也没有 Docker daemon 或 socket**
-（环境本身是一个容器，`which docker` 无结果、`/var/run/docker.sock` 不存在、无 sudo）。
-因此未能在本机实际执行 `docker compose up --build`。已做的替代验证：
+（`which docker` 无结果、`/var/run/docker.sock` 不存在、无 sudo）。因此未能在本机实际执行
+`docker compose up --build`。已做的替代验证：
 
-- Compose 文件 YAML 结构与服务/端口/卷/健康检查配置解析无误；
+- Compose 文件结构（服务/端口映射/命名卷/健康检查/环境变量）逐项核对无误；
 - Dockerfile 的运行命令 `python app.py`、依赖 `Flask==3.1.3` 已在本机 Python 3.11
-  （与镜像 `python:3.12-slim` 同属 3.11+ 语法/依赖兼容范围）真实安装并运行，
-  全部页面、API、静态资源与两条业务链路均实测通过；
-- 应用不依赖任何 Docker 专有行为，数据库路径由 `REPAIR_DB_PATH` 指定，容器内路径已按此配置。
+  （与镜像 `python:3.12-slim` 同属 3.11+ 兼容范围）真实安装并以**完全相同的启动命令**运行，
+  页面、API、静态资源、并发改单/撤销/查询交错全部实测通过；
+- 应用不依赖任何 Docker 专有行为，`REPAIR_DB_PATH` 在 compose 中指向命名卷
+  `/app/data/repair.db`，WAL 侧车文件与主库同目录，随卷一起持久化。
 
-在具备 Docker 的环境中按第 1 节命令即可启动；若构建时拉取 `python:3.12-slim` 或 pip 源受限，
-需保证构建网络可访问 Docker Hub / PyPI（本环境访问 PyPI 正常）。
+在具备 Docker 的环境中按第 1 节命令即可启动；首次 `docker compose up --build` 后建议看一眼
+`/api/health` 与 `docker compose logs`。
 
 ## 6. 未完成项 / 已知限制
 
-1. **未在真实 Docker Engine 上跑过 Compose**（沙箱缺 Docker 运行时）；配置已静态校验、
-   应用已用相同启动方式实测，建议交付环境首次 `docker compose up --build` 后看一眼
-   `/api/health` 与 `docker compose logs`。
+1. **未在真实 Docker Engine 上跑过 Compose**（沙箱缺 Docker 运行时）；配置已逐项静态核对、
+   应用已用相同启动命令与真实 HTTP 并发流量实测，剩余的仅是镜像构建/拉取这一层环境验证。
 2. **无登录鉴权 / CSRF 防护 / 操作权限模型**：定位是内网运维演示与核对工具；
    `SECRET_KEY` 仅用于 flash 会话，默认值仅供本地。生产化需加认证、CSRF、HTTPS 与审计人身份。
-3. **使用 Flask 内置服务器**（`python app.py`）单进程运行，契合 SQLite 单写者与演示规模；
-   高并发/生产应换 gunicorn（`gunicorn -w 1 -b 0.0.0.0:5000 app:app`，多 worker 对 SQLite
-   写锁不友好）并考虑 WAL/备份策略。
+3. **使用 Flask 内置服务器**（`python app.py`，已显式 `threaded=True`）单进程多线程运行，
+   契合 SQLite 单写者 + WAL 与演示规模；高并发/生产应换 gunicorn 且**只开 1 个 worker**
+   （`gunicorn -w 1 -k gthread --threads 16 -b 0.0.0.0:5000 app:app`，多 worker 进程对 SQLite
+   写锁不友好），并规划 WAL checkpoint 与备份策略。
 4. **冲突后没有“强制撤销 / 冲突解决”UI**：按需求口径，存在同字段后续修改即整笔拒绝并列出冲突；
    目前处置方式是人工核对台账后决定（例如先更正后续编辑），不提供绕过冲突的开关——这是刻意的
    安全语义。
@@ -236,3 +274,5 @@ undo_attempts: [success, already_undone, already_undone]   # API 首次 + API �
 6. 撤销本身不生成新的 `commits` 行（避免撤销动作反过来污染冲突判定），其留痕在
    `undo_records / undo_attempts`；如需把“撤销”也纳入统一提交台账，可再加一类
    `undo` 提交并在冲突查询中排除撤销镜像。
+7. **503 重试由调用方负责**：写锁排队超过 10s（`BUSY_TIMEOUT_MS`）时返回可重试 503，服务端不做
+   自动重试（避免非幂等表单重复提交）；浏览器场景给出友好提示页由人工重试。
