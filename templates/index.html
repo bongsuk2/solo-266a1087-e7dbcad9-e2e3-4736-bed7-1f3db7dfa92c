@@ -1,0 +1,190 @@
+{% extends "base.html" %}
+{% block content %}
+
+{# ---------- 内置误提交醒目横幅 ---------- #}
+{% if seed_bad %}
+<section class="card alert-banner" id="seed-bad">
+  <div class="alert-text">
+    <h2>⚠️ 待撤销的误提交：<span class="mono">{{ seed_bad.commit_no }}</span></h2>
+    <p>{{ seed_bad.note }}</p>
+    <p class="muted small">
+      发生时间 {{ seed_bad.created_at }} · 操作人 {{ seed_bad.actor }}
+      · 台账记录 {{ seed_bad.change_count }} 个字段变更（4 张单 × 优先级/处理组）
+    </p>
+  </div>
+  <form method="post" action="{{ url_for('undo_view') }}" class="alert-action"
+        onsubmit="return confirm('确认凭 {{ seed_bad.commit_no }} 撤销这笔误提交？\n若期间有同字段后续修改，将整笔拒绝并列出冲突。');">
+    <input type="hidden" name="commit_no" value="{{ seed_bad.commit_no }}">
+    <button class="btn btn-danger btn-lg" type="submit">凭号撤销这笔误提交</button>
+  </form>
+</section>
+{% endif %}
+
+{# ---------- 批量批改 + 维修单列表 ---------- #}
+<section class="card" id="batch">
+  <div class="card-head">
+    <h2>📋 维修单与批量批改</h2>
+    <p class="muted">勾选多张单，统一修改「优先级」和/或「处理组」；整批在一个 SQLite 事务内提交，
+      只记录实际变化的字段，并生成一个可凭以撤销的<strong>提交号</strong>。</p>
+  </div>
+
+  <form method="post" action="{{ url_for('batch_edit_view') }}" id="batch-form">
+    <div class="toolbar">
+      <label class="field-inline">
+        <span>优先级改为</span>
+        <select name="priority">
+          <option value="">— 不修改 —</option>
+          {% for opt in FIELD_SPECS.priority.options %}
+            <option value="{{ opt }}">{{ opt }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field-inline">
+        <span>处理组改为</span>
+        <select name="handling_group">
+          <option value="">— 不修改 —</option>
+          {% for opt in FIELD_SPECS.handling_group.options %}
+            <option value="{{ opt }}">{{ opt }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <input type="text" name="note" class="grow" maxlength="100"
+             placeholder="备注（可选），例如：夜间统一调整处理组">
+      <button class="btn btn-primary" type="submit">提交批量批改并取得提交号</button>
+    </div>
+
+    <div class="table-scroll">
+      <table class="grid orders-grid">
+        <thead>
+          <tr>
+            <th class="col-check"><input type="checkbox" id="select-all" title="全选/取消"></th>
+            <th>单号</th>
+            <th>标题</th>
+            <th>优先级</th>
+            <th>处理组</th>
+            <th>状态</th>
+            <th>经办人</th>
+            <th class="col-actions">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% set prio_class = {'低': 'p-low', '中': 'p-mid', '高': 'p-high', '紧急': 'p-urgent'} %}
+          {% set status_class = {'待处理': 's-todo', '处理中': 's-doing', '已挂起': 's-hold', '已完成': 's-done', '已取消': 's-cancel'} %}
+          {% for o in orders %}
+            <tr>
+              <td class="col-check"><input type="checkbox" name="order_ids" value="{{ o.id }}" class="order-check"></td>
+              <td class="mono strong">{{ o.order_no }}</td>
+              <td class="title-cell">{{ o.title }}<div class="muted small desc-cell">{{ o.description }}</div></td>
+              <td><span class="badge priority-badge {{ prio_class.get(o.priority, '') }}">{{ o.priority }}</span></td>
+              <td><span class="badge group-badge">{{ o.handling_group }}</span></td>
+              <td><span class="badge status-badge {{ status_class.get(o.status, '') }}">{{ o.status }}</span></td>
+              <td>{{ o.assignee or '—' }}</td>
+              <td class="col-actions">
+                <a class="btn btn-small btn-ghost" href="{{ url_for('order_edit_form', order_id=o.id) }}">✏️ 单独更正</a>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="hint">提示：不选择字段（两项都为“不修改”）或新值与当前值完全相同时不会生成提交号；
+      每张单也可以点“单独更正”修改状态、经办人等其他字段。</p>
+  </form>
+</section>
+
+{# ---------- 凭提交号撤销 ---------- #}
+<section class="card" id="undo">
+  <div class="card-head">
+    <h2>↩️ 凭提交号撤销</h2>
+    <p class="muted">输入提交号（如 <code>TX-000001</code>）。撤销采用<strong>字段级旧值镜像</strong>：
+      只还原该事务实际改变的字段，保留之后对其他字段的编辑；若任一待还原字段后来被改过
+      （即使值已改回），整笔拒绝并列出冲突；同一提交重复撤销只返回首次结果。</p>
+  </div>
+
+  <form method="post" action="{{ url_for('undo_view') }}" class="undo-bar" id="undo-form">
+    <input type="text" name="commit_no" id="undo-commit-input"
+           value="{{ undo_result.commit_no if undo_result else '' }}"
+           placeholder="请输入提交号，例如 TX-000001" required autocomplete="off">
+    <button class="btn btn-danger" type="submit">撤销该提交</button>
+  </form>
+
+  {% if undo_result %}
+    {% include "_undo_result.html" %}
+  {% else %}
+    <div class="undo-placeholder">
+      <p>还没有执行撤销。可直接使用上方误提交横幅中的按钮，或在下面台账中对任意提交点“撤销”。</p>
+    </div>
+  {% endif %}
+</section>
+
+{# ---------- 提交台账 ---------- #}
+<section class="card" id="commits">
+  <div class="card-head">
+    <h2>🧾 提交台账（字段级前后镜像）</h2>
+    <p class="muted">所有批改与更正都在此留痕；点击提交号可填入撤销框，也可直接撤销。</p>
+  </div>
+  <div class="table-scroll">
+    <table class="grid ledger-grid">
+      <thead>
+        <tr>
+          <th>提交号</th>
+          <th>类型</th>
+          <th>说明 / 字段变更明细</th>
+          <th>时间 / 操作人</th>
+          <th>撤销状态</th>
+          <th class="col-actions">操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in commits %}
+          <tr class="ledger-row{% if c.undone_at %} is-undone{% endif %}">
+            <td class="mono strong commit-no-cell">
+              <a href="#undo" class="fill-commit" data-commit="{{ c.commit_no }}">{{ c.commit_no }}</a>
+            </td>
+            <td><span class="kind-pill kind-{{ c.kind }}">{{ KIND_LABELS.get(c.kind, c.kind) }}</span></td>
+            <td>
+              <div class="commit-note">{{ c.note }}</div>
+              <div class="chip-list">
+                {% for ch in changes_by.get(c.commit_no, []) %}
+                  <span class="change-chip" title="{{ ch.order_no }} {{ ch.field_label }}">
+                    {{ ch.order_no }} · {{ ch.field_label }}：
+                    <span class="chip-old">{{ ch.old_value }}</span> → <span class="chip-new">{{ ch.new_value }}</span>
+                  </span>
+                {% endfor %}
+              </div>
+            </td>
+            <td class="small muted">
+              <div>{{ c.created_at }}</div>
+              <div>{{ c.actor }}</div>
+            </td>
+            <td>
+              {% if c.undone_at %}
+                <span class="state state-undone">✅ 已撤销</span>
+                <div class="muted small">{{ c.undone_at }}</div>
+              {% else %}
+                <span class="state state-active">● 未撤销</span>
+              {% endif %}
+            </td>
+            <td class="col-actions">
+              {% if c.undone_at %}
+                <form method="post" action="{{ url_for('undo_view') }}" class="inline-form"
+                      title="重复撤销将回放首次结果，不会再次还原">
+                  <input type="hidden" name="commit_no" value="{{ c.commit_no }}">
+                  <button class="btn btn-small btn-ghost" type="submit">查看撤销结果</button>
+                </form>
+              {% else %}
+                <form method="post" action="{{ url_for('undo_view') }}" class="inline-form"
+                      onsubmit="return confirm('确认撤销 {{ c.commit_no }}？');">
+                  <input type="hidden" name="commit_no" value="{{ c.commit_no }}">
+                  <button class="btn btn-small btn-danger" type="submit">撤销</button>
+                </form>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{% endblock %}

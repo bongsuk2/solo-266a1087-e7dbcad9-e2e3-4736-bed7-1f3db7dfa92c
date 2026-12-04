@@ -1,0 +1,13 @@
+.git
+.gitignore
+__pycache__/
+**/__pycache__/
+*.pyc
+.venv/
+venv/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+/tmp/
+scripts/__pycache__/
+tests/__pycache__/

@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 运行时 SQLite 数据（首次启动自动播种）
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# 系统/编辑器
+.DS_Store
+*.log
+.env

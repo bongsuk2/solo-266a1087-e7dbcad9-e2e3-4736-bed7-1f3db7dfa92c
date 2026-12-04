@@ -1,0 +1,30 @@
+version: "3.8"
+
+services:
+  repair-undo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: repair-undo:latest
+    container_name: repair-undo
+    ports:
+      # 宿主端口可用 HOST_PORT 覆盖，默认 5000
+      - "${HOST_PORT:-5000}:5000"
+    volumes:
+      # SQLite 数据库持久化到命名卷；首次启动自动建表并写入内置维修单与误提交 TX-000001
+      - repair-data:/app/data
+    environment:
+      - REPAIR_DB_PATH=/app/data/repair.db
+      - PORT=5000
+      # 生产部署请通过 .env 或密钥注入覆盖
+      - SECRET_KEY=${SECRET_KEY:-repair-undo-demo-secret-key-change-me}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/api/health', timeout=5).status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  repair-data:

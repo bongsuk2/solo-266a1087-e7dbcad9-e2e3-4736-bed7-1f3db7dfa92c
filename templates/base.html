@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}维修单事务撤销台{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap topbar-inner">
+    <div class="brand">
+      <span class="brand-mark">🛠️</span>
+      <div>
+        <div class="brand-title">维修单事务撤销台</div>
+        <div class="brand-sub">Flask · SQLite · 字段级提交镜像与冲突保护</div>
+      </div>
+    </div>
+    <nav class="topnav">
+      <a href="{{ url_for('index') }}">撤销首页</a>
+      <a href="{{ url_for('index') }}#batch">批量批改</a>
+      <a href="{{ url_for('index') }}#undo">凭号撤销</a>
+      <a href="{{ url_for('index') }}#commits">提交台账</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <div class="flash-stack">
+        {% for category, message in messages %}
+          <div class="flash flash-{{ category }}" role="status">{{ message }}</div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endwith %}
+
+  {% block content %}{% endblock %}
+</main>
+
+<footer class="wrap footer">
+  <span>数据存储于 SQLite（{{ '容器内 /app/data/repair.db' if config.get('DB_PATH','').startswith('/app') else config.get('DB_PATH','') }}）</span>
+  <span>撤销规则：只还原目标事务实际改动的字段；同字段后续修改即冲突；重复撤销幂等。</span>
+</footer>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

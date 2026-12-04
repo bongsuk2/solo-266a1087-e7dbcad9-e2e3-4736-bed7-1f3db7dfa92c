@@ -1,0 +1,94 @@
+{# 撤销结果片段：r 为 undo_by_commit 返回的结果字典 #}
+{% set r = undo_result %}
+<div class="result result-{{ r.outcome }}{% if r.idempotent_replay %} is-replay{% endif %}">
+
+  {% if r.outcome == 'not_found' %}
+    <h3 class="result-title">❓ 未找到提交号</h3>
+    <p>{{ r.message }}</p>
+    <p class="hint">可在下方“提交台账”中复制完整提交号（形如 <code>TX-000001</code>）。</p>
+
+  {% elif r.outcome == 'conflict' %}
+    <h3 class="result-title">⛔ 整笔撤销已拒绝 · 发现 {{ r.conflicts|length }} 处字段冲突</h3>
+    <p class="result-message">{{ r.message }}</p>
+    <div class="conflict-rule">
+      冲突判定口径：只要待还原字段在 <strong>{{ r.commit_no }}</strong> 之后被任何后续提交写入过
+      （<strong>即使后来的值已经改回原值</strong>），即判定冲突；本次未执行任何还原。
+    </div>
+    <div class="table-scroll">
+      <table class="grid conflict-grid">
+        <thead>
+          <tr>
+            <th>维修单</th>
+            <th>冲突字段</th>
+            <th>撤销要还原为</th>
+            <th>误提交写入</th>
+            <th>当前值</th>
+            <th>该字段的后续修改（按时间）</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for c in r.conflicts %}
+            <tr class="conflict-row">
+              <td>
+                <div class="mono strong">{{ c.order_no }}</div>
+                <div class="muted small">{{ c.title }}</div>
+              </td>
+              <td><span class="field-tag">{{ c.field_label }}</span></td>
+              <td><span class="value-old">{{ c.restore_to }}</span></td>
+              <td><span class="value-new">{{ c.committed_value }}</span></td>
+              <td><span class="value-current">{{ c.current_value }}</span></td>
+              <td>
+                <ul class="later-list">
+                  {% for m in c.later_modifications %}
+                    <li>
+                      <span class="mono">{{ m.later_commit_no }}</span>
+                      <span class="kind-pill kind-{{ m.later_kind }}">{{ KIND_LABELS.get(m.later_kind, m.later_kind) }}</span>
+                      <span class="muted small">{{ m.later_created_at }}</span>
+                      <div class="diff-line">{{ m.later_old }} <span class="arrow">→</span> {{ m.later_new }}</div>
+                    </li>
+                  {% endfor %}
+                </ul>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+  {% else %}
+    <h3 class="result-title">✅ 撤销成功 · {{ r.commit_no }} 已还原 {{ r.restored_count }} 个字段</h3>
+    {% if r.idempotent_replay %}
+      <div class="replay-note">
+        ♻️ 该提交此前已成功撤销（首次撤销时间：{{ r.first_undone_at }}）。
+        本次是<strong>重复撤销请求</strong>，系统直接回放首次结果，<strong>没有再次执行还原</strong>，
+        因此不会产生第二份撤销结果。
+      </div>
+    {% else %}
+      <p class="result-message">{{ r.commit_note }}</p>
+      <p class="muted small">撤销执行时间：{{ r.undone_at }} · 涉及维修单：{{ r.orders_touched|join('、') }}</p>
+    {% endif %}
+    <p class="preserve-note">🛡️ {{ r.preserved_note }}</p>
+    <div class="table-scroll">
+      <table class="grid restore-grid">
+        <thead>
+          <tr>
+            <th>维修单</th>
+            <th>还原字段</th>
+            <th>提交前旧值（本次还原为）</th>
+            <th>该提交曾写入</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for item in r.restored %}
+            <tr>
+              <td class="mono strong">{{ item.order_no }}</td>
+              <td><span class="field-tag">{{ item.field_label }}</span></td>
+              <td><span class="value-old">{{ item.restored_value }}</span></td>
+              <td><span class="value-new">{{ item.value_after_commit }}</span></td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% endif %}
+</div>
